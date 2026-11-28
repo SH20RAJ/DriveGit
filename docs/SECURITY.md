@@ -27,7 +27,10 @@ DriveGit can contain private documents, source code, photos and other sensitive 
 - Revalidate before writes/rename to reduce time-of-check/time-of-use risk.
 - Refuse suspicious case-colliding paths on case-insensitive filesystems.
 
-### Malicious or corrupt remote
+### Malicious or corrupt metadata
+- Validate symbolic HEAD values before resolving a ref path; only simple names under `refs/heads/` are accepted.
+- Validate object IDs before constructing object-store paths.
+- Verify commit object hashes and validate tree IDs, parent IDs, author fields, timestamps and messages before using commit metadata.
 - Validate format version, object schema, sizes, hashes, tree paths and parent relationships before checkout.
 - Bound metadata size, nesting depth, entry count and string length.
 - Never execute files or project hooks from remote snapshots.

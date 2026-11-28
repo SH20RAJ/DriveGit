@@ -29,6 +29,11 @@ export type StatusResult = {
 export type CommitSummary = { id: string; commit: Commit };
 
 const FORMAT_VERSION = 1;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+function isValidBranchName(branch: string): boolean {
+  return /^[A-Za-z0-9._-]+$/.test(branch) && branch !== '.' && branch !== '..' && !branch.includes('..');
+}
 
 function digest(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
@@ -82,6 +87,10 @@ async function hashFile(file: string): Promise<string> {
   return hash.digest('hex');
 }
 function objectPath(repo: Repo, kind: 'blobs' | 'trees' | 'commits', id: string): string {
+  if (!SHA256_RE.test(id)) {
+    const label = kind === 'blobs' ? 'blob' : kind === 'trees' ? 'tree' : 'commit';
+    throw new Error('Invalid ' + label + ' object ID: ' + id);
+  }
   return path.join(repo.gitDir, 'objects', kind, id + (kind === 'blobs' ? '' : '.json'));
 }
 async function storeBlob(repo: Repo, absolute: string): Promise<Entry> {
@@ -131,10 +140,47 @@ async function saveCommit(repo: Repo, commit: Commit): Promise<string> {
 async function loadCommit(repo: Repo, id: string): Promise<Commit> {
   const file = objectPath(repo, 'commits', id);
   if (!(await exists(file))) throw new Error('Unknown commit ' + id);
-  const commit = await readJson<Commit>(file);
-  if (digest(JSON.stringify(commit)) !== id) throw new Error('Commit integrity check failed: ' + id);
-  if (commit.formatVersion !== FORMAT_VERSION) throw new Error('Unsupported commit format: ' + commit.formatVersion);
-  return commit;
+  const raw = await readJson<unknown>(file);
+  if (digest(JSON.stringify(raw)) !== id) throw new Error('Commit integrity check failed: ' + id);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid commit metadata: expected an object.');
+  }
+
+  const value = raw as Record<string, unknown>;
+  if (value.formatVersion !== FORMAT_VERSION) {
+    throw new Error('Unsupported commit format: ' + value.formatVersion);
+  }
+  if (typeof value.tree !== 'string' || !SHA256_RE.test(value.tree)) {
+    throw new Error('Invalid commit metadata: tree must be a SHA-256 ID.');
+  }
+  if (!Array.isArray(value.parents) || value.parents.length > 16 ||
+      value.parents.some((parent) => typeof parent !== 'string' || !SHA256_RE.test(parent))) {
+    throw new Error('Invalid commit metadata: parents must be an array of SHA-256 IDs.');
+  }
+  const parents = value.parents as string[];
+  if (new Set(parents).size !== parents.length || parents.includes(id)) {
+    throw new Error('Invalid commit metadata: parents must be unique and cannot reference the commit itself.');
+  }
+
+  const author = value.author;
+  if (!author || typeof author !== 'object' || Array.isArray(author)) {
+    throw new Error('Invalid commit metadata: author must contain a name and email.');
+  }
+  const identity = author as Record<string, unknown>;
+  if (typeof identity.name !== 'string' || !identity.name.trim() || identity.name.length > 4096 ||
+      typeof identity.email !== 'string' || !identity.email.trim() || identity.email.length > 4096) {
+    throw new Error('Invalid commit metadata: author name and email must be non-empty strings.');
+  }
+
+  const timestamp = value.timestamp;
+  if (typeof timestamp !== 'string' || timestamp.length > 64 ||
+      !Number.isFinite(Date.parse(timestamp)) || new Date(timestamp).toISOString() !== timestamp) {
+    throw new Error('Invalid commit metadata: timestamp must be a canonical ISO-8601 UTC value.');
+  }
+  if (typeof value.message !== 'string' || !value.message.trim() || value.message.length > 1_000_000) {
+    throw new Error('Invalid commit metadata: message must be a non-empty string of at most 1 MB.');
+  }
+  return value as unknown as Commit;
 }
 async function readConfig(gitDir: string): Promise<Repo['config']> {
   const config = await readJson<Repo['config']>(path.join(gitDir, 'config.json'));
@@ -161,7 +207,7 @@ export async function initRepository(rootPath = process.cwd(), branch = 'main'):
   const root = path.resolve(rootPath);
   const gitDir = path.join(root, '.drivegit');
   if (await exists(gitDir)) throw new Error('A .drivegit directory already exists here.');
-  if (!/^[A-Za-z0-9._-]+$/.test(branch) || branch === '.' || branch === '..' || branch.includes('..')) {
+  if (!isValidBranchName(branch)) {
     throw new Error('Invalid branch name: ' + branch);
   }
   await mkdir(root, { recursive: true });
@@ -178,16 +224,27 @@ export async function initRepository(rootPath = process.cwd(), branch = 'main'):
   await atomicWrite(path.join(gitDir, '.gitkeep'), '');
   return root;
 }
-async function headInfo(repo: Repo): Promise<{ branch: string; id: string | null }> {
+async function headInfo(repo: Repo): Promise<{ branch: string; id: string | null; refPath: string | null }> {
   const headText = (await readFile(path.join(repo.gitDir, 'HEAD'), 'utf8')).trim();
   if (headText.startsWith('ref: ')) {
     const ref = headText.slice(5);
-    const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
-    const refFile = path.join(repo.gitDir, ref);
-    const id = await readFile(refFile, 'utf8').catch(() => '');
-    return { branch, id: id.trim() || null };
+    const prefix = 'refs/heads/';
+    if (!ref.startsWith(prefix)) {
+      throw new Error('Invalid HEAD reference: expected refs/heads/<branch>.');
+    }
+    const branch = ref.slice(prefix.length);
+    if (!isValidBranchName(branch)) {
+      throw new Error('Invalid HEAD reference: unsafe branch name.');
+    }
+    const refPath = path.join(repo.gitDir, 'refs', 'heads', branch);
+    const id = (await readFile(refPath, 'utf8').catch(() => '')).trim();
+    if (id && !SHA256_RE.test(id)) {
+      throw new Error('Invalid commit ID in branch reference: ' + branch);
+    }
+    return { branch, id: id || null, refPath };
   }
-  return { branch: '(detached HEAD)', id: headText || null };
+  if (!SHA256_RE.test(headText)) throw new Error('Invalid detached HEAD commit ID.');
+  return { branch: '(detached HEAD)', id: headText, refPath: null };
 }
 async function indexTree(repo: Repo): Promise<Tree> {
   const file = path.join(repo.gitDir, 'index.json');
@@ -334,8 +391,7 @@ export async function createCommit(startPath: string, message: string): Promise<
     message: trimmed
   };
   const id = await saveCommit(repo, commit);
-  const headText = (await readFile(path.join(repo.gitDir, 'HEAD'), 'utf8')).trim();
-  const ref = headText.startsWith('ref: ') ? path.join(repo.gitDir, headText.slice(5)) : path.join(repo.gitDir, 'HEAD');
+  const ref = previous.refPath ?? path.join(repo.gitDir, 'HEAD');
   await atomicWrite(ref, id + '\n');
   await atomicWrite(path.join(repo.gitDir, 'index.json'), JSON.stringify(sortedTree(index), null, 2) + '\n');
   return { id, commit };
@@ -357,15 +413,17 @@ export async function resolveRevision(repo: Repo, revision = 'HEAD'): Promise<{ 
     const head = await headInfo(repo);
     if (!head.id) throw new Error('No commits yet. Create a commit first.');
     current = head.id;
-  } else {
+  } else if (isValidBranchName(current)) {
     const refFile = path.join(repo.gitDir, 'refs', 'heads', current);
     if (await exists(refFile)) {
       const branchId = (await readFile(refFile, 'utf8')).trim();
       if (!branchId) throw new Error('Branch has no commits yet: ' + current);
+      if (!SHA256_RE.test(branchId)) throw new Error('Invalid commit ID in branch reference: ' + current);
       current = branchId;
     }
   }
-  if (!/^[a-f0-9]{7,64}$/.test(current)) {
+  if (!SHA256_RE.test(current)) {
+    if (!/^[a-f0-9]{7,63}$/.test(current)) throw new Error('Unknown revision: ' + revision);
     const names = await readdir(path.join(repo.gitDir, 'objects', 'commits'));
     const matches = names.filter((name) => name.startsWith(current) && name.endsWith('.json'));
     if (matches.length !== 1) throw new Error(matches.length === 0 ? 'Unknown revision: ' + revision : 'Ambiguous revision: ' + revision);
