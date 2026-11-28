@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createCommit, diffRepository, initRepository, listLog, restorePaths, stagePaths, statusRepository, verifyRepository } from '../src/core.js';
+import { createCommit, diffRepository, initRepository, listLog, restorePaths, showCommit, stagePaths, statusRepository, verifyRepository } from '../src/core.js';
 
 const roots: string[] = [];
 async function fixture(): Promise<string> {
@@ -107,6 +108,60 @@ describe('local snapshot engine', () => {
     await rm(path.join(root, 'linkdir'), { recursive: true, force: true });
     await symlink(outside, path.join(root, 'linkdir'));
     await expect(restorePaths(root, commit.id, ['linkdir'])).rejects.toThrow('symlinked directory');
+  });
+
+  it('resolves abbreviated commit IDs to their full object IDs', async () => {
+    const root = await fixture();
+    await initRepository(root);
+    await writeFile(path.join(root, 'notes.txt'), 'short revisions work\n');
+    await stagePaths(root, ['notes.txt']);
+    const commit = await createCommit(root, 'Short revision fixture');
+
+    expect((await showCommit(root, commit.id.slice(0, 8))).id).toBe(commit.id);
+  });
+
+  it('rejects malformed commit metadata even when its object hash matches', async () => {
+    const root = await fixture();
+    await initRepository(root);
+    const malformed = {
+      formatVersion: 1,
+      tree: '../outside-tree',
+      parents: [],
+      author: { name: 'Test User', email: 'test@example.com' },
+      timestamp: new Date().toISOString(),
+      message: 'Malformed tree reference'
+    };
+    const serialized = JSON.stringify(malformed);
+    const id = createHash('sha256').update(serialized).digest('hex');
+    await writeFile(path.join(root, '.drivegit', 'objects', 'commits', id + '.json'), serialized);
+    await writeFile(path.join(root, '.drivegit', 'refs', 'heads', 'main'), id + '\n');
+
+    await expect(listLog(root)).rejects.toThrow('Invalid commit metadata: tree must be a SHA-256 ID.');
+  });
+
+  it('does not resolve revisions through paths outside refs/heads', async () => {
+    const root = await fixture();
+    await initRepository(root);
+    await writeFile(path.join(root, 'notes.txt'), 'revision path safety\n');
+    await stagePaths(root, ['notes.txt']);
+    const commit = await createCommit(root, 'Revision path fixture');
+
+    await writeFile(path.join(root, 'outside-ref'), commit.id + '\n');
+    await expect(showCommit(root, '../../../outside-ref')).rejects.toThrow('Unknown revision');
+  });
+
+  it('rejects a path-traversing symbolic HEAD before commit can write outside refs', async () => {
+    const root = await fixture();
+    await initRepository(root);
+    await writeFile(path.join(root, 'notes.txt'), 'staged content\n');
+    await stagePaths(root, ['notes.txt']);
+
+    const sentinel = path.join(root, 'outside-ref');
+    await writeFile(sentinel, 'leave this file untouched\n');
+    await writeFile(path.join(root, '.drivegit', 'HEAD'), 'ref: refs/heads/../../../outside-ref\n');
+
+    await expect(createCommit(root, 'Must not escape refs')).rejects.toThrow('Invalid HEAD reference');
+    expect(await readFile(sentinel, 'utf8')).toBe('leave this file untouched\n');
   });
 
   it('does not follow symlinks or stage ignored paths', async () => {
